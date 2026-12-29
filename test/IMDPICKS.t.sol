@@ -4,20 +4,7 @@ pragma solidity 0.8.26;
 import {IERC20Errors} from "@openzeppelin/contracts/interfaces/draft-IERC6093.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {IMDPICKS} from "../src/IMDPICKS.sol";
-
-interface Vm {
-    struct Log {
-        bytes32[] topics;
-        bytes data;
-        address emitter;
-    }
-
-    function recordLogs() external;
-    function getRecordedLogs() external returns (Log[] memory);
-    function expectEmit(address emitter) external;
-    function expectRevert(bytes calldata reason) external;
-    function prank(address sender) external;
-}
+import {Vm} from "./helpers/Vm.sol";
 
 contract IMDPICKSTest {
     Vm private constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
@@ -174,5 +161,84 @@ contract IMDPICKSTest {
         assert(token.totalSupply() == SUPPLY);
         assert(token.balanceOf(address(this)) == SUPPLY);
         assert(token.balanceOf(HOLDER) == 0);
+    }
+
+    function testReplacingAnApprovalOnlyChangesThatSpendersLimit() public {
+        assert(token.approve(SPENDER, 10));
+        assert(token.approve(HOLDER, 8));
+        vm.prank(SPENDER);
+        assert(token.transferFrom(address(this), HOLDER, 4));
+        assert(token.allowance(address(this), SPENDER) == 6);
+
+        assert(token.approve(SPENDER, 2));
+        vm.expectRevert(abi.encodeWithSelector(IERC20Errors.ERC20InsufficientAllowance.selector, SPENDER, 2, 3));
+        vm.prank(SPENDER);
+        token.transferFrom(address(this), HOLDER, 3);
+
+        vm.prank(SPENDER);
+        assert(token.transferFrom(address(this), HOLDER, 2));
+        vm.prank(HOLDER);
+        assert(token.transferFrom(address(this), HOLDER, 8));
+        assert(token.allowance(address(this), SPENDER) == 0);
+        assert(token.allowance(address(this), HOLDER) == 0);
+        assert(token.balanceOf(HOLDER) == 14);
+        assert(token.balanceOf(address(this)) == SUPPLY - 14);
+    }
+
+    function testDelegatedSelfTransferConsumesEvenALargeFiniteAllowance() public {
+        uint256 grant = type(uint256).max - 1;
+        assert(token.approve(SPENDER, grant));
+        vm.expectEmit(address(token));
+        emit IERC20.Transfer(address(this), address(this), SUPPLY);
+        vm.prank(SPENDER);
+        assert(token.transferFrom(address(this), address(this), SUPPLY));
+        assert(token.balanceOf(address(this)) == SUPPLY);
+        assert(token.balanceOf(SPENDER) == 0);
+        assert(token.allowance(address(this), SPENDER) == grant - SUPPLY);
+    }
+
+    function testDelegatedTransferToZeroRollsBackAllowance() public {
+        assert(token.approve(SPENDER, SUPPLY));
+        vm.expectRevert(abi.encodeWithSelector(IERC20Errors.ERC20InvalidReceiver.selector, address(0)));
+        vm.prank(SPENDER);
+        token.transferFrom(address(this), address(0), SUPPLY);
+        assert(token.allowance(address(this), SPENDER) == SUPPLY);
+        assert(token.balanceOf(address(this)) == SUPPLY);
+        assert(token.balanceOf(address(0)) == 0);
+        assert(token.totalSupply() == SUPPLY);
+    }
+
+    function testEmptyAccountCanTransferZeroByDelegateWithoutApproval() public {
+        vm.expectEmit(address(token));
+        emit IERC20.Transfer(HOLDER, DISTRIBUTOR, 0);
+        vm.prank(SPENDER);
+        assert(token.transferFrom(HOLDER, DISTRIBUTOR, 0));
+        assert(token.balanceOf(HOLDER) == 0);
+        assert(token.balanceOf(DISTRIBUTOR) == 0);
+        assert(token.allowance(HOLDER, SPENDER) == 0);
+    }
+
+    function testInfiniteApprovalStillRejectsAnUnfundedSelfTransfer() public {
+        vm.prank(HOLDER);
+        assert(token.approve(SPENDER, type(uint256).max));
+        vm.expectRevert(abi.encodeWithSelector(IERC20Errors.ERC20InsufficientBalance.selector, HOLDER, 0, 1));
+        vm.prank(SPENDER);
+        token.transferFrom(HOLDER, HOLDER, 1);
+        assert(token.allowance(HOLDER, SPENDER) == type(uint256).max);
+        assert(token.balanceOf(HOLDER) == 0);
+    }
+
+    /// forge-config: default.fuzz.runs = 1000
+    function testFuzzHolderCanReturnEveryUnitReceived(uint256 seed) public {
+        uint256 amount = seed % (SUPPLY + 1);
+        assert(token.transfer(HOLDER, amount));
+        assert(token.balanceOf(HOLDER) == amount);
+        assert(token.balanceOf(address(this)) == SUPPLY - amount);
+
+        vm.prank(HOLDER);
+        assert(token.transfer(address(this), amount));
+        assert(token.balanceOf(HOLDER) == 0);
+        assert(token.balanceOf(address(this)) == SUPPLY);
+        assert(token.totalSupply() == SUPPLY);
     }
 }
